@@ -219,13 +219,13 @@ class PowerUsageETL:
             return
         
         df = pl.read_parquet(self.database_file)
-        
+
         print("\nDatabase Statistics:")
         print(f"Total rows: {len(df)}")
-        print(f"Date range: {df['Datetime'].min()} to {df['Datetime'].max()}")
+        print(f"Date range: {df['Datetime'].min()} to {df['Datetime'].max()}") # type: ignore[str-bytes-safe]
         print(f"Unique accounts: {df['Account_No'].n_unique()}")
         print(f"Unique recorders: {df['Recorder_ID'].n_unique()}")
-        print(f"Average power usage: {df['Power_kW'].mean():.2f} kW")
+        print(f"Average power usage: {df['Power_kW'].mean():.2f} kW") # type: ignore[str-bytes-safe]
 
 
 def run():
