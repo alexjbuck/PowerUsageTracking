@@ -37,5 +37,3 @@ Once the data from the new spreadsheet is transformed into this 4 column structu
 ### Deduplication
 
 If there are rows with the same Datetime, Power kW, Recorder ID, and Account No then the version with the latest "datetime modified" should be dropped and those rows deduplicated.
-
-

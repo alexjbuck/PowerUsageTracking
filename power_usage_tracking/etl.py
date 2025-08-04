@@ -2,17 +2,14 @@
 Power Usage Tracking ETL Pipeline
 
 This module processes Excel files from Dominion Energy containing power usage data,
-transforms them into a normalized format, and stores them in a DuckDB-managed parquet database.
+transforms them into a normalized format, and stores them in a parquet database.
 """
 
-import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
-import duckdb
-import pandas as pd
 import polars as pl
 
 
@@ -44,14 +41,11 @@ class PowerUsageETL:
             Polars DataFrame with extracted data
         """
         try:
-            # Read the kW Usage Data tab
-            df = pd.read_excel(file_path, sheet_name="kW Usage Data")
+            # Read the kW Usage Data tab directly with polars
+            df = pl.read_excel(file_path, sheet_name="kW Usage Data")
             
-            # Convert to Polars for better performance
-            df_pl = pl.from_pandas(df)
-            
-            print(f"Extracted {len(df_pl)} rows from {file_path.name}")
-            return df_pl
+            print(f"Extracted {len(df)} rows from {file_path.name}")
+            return df
             
         except Exception as e:
             print(f"Error reading {file_path}: {e}")
@@ -90,61 +84,45 @@ class PowerUsageETL:
         })
         
         # Melt the time columns
-        df_melted = df.melt(
-            id_vars=["Account_No", "Recorder_ID", "Date"],
-            value_vars=time_columns,
+        df_melted = df.unpivot(
+            index=["Account_No", "Recorder_ID", "Date"],
+            on=time_columns,
             variable_name="Time",
             value_name="Power_kW"
         )
         
-        # Parse time column and combine with date to create datetime
+        # Parse date and time, then combine them into datetime
         df_transformed = df_melted.with_columns([
-            # Convert Date to datetime
+            # Convert Date to date type
             pl.col("Date").str.strptime(pl.Date, format="%m/%d/%Y"),
             
-            # Clean up time string and parse
-            pl.col("Time").str.replace(" kW", "").alias("Time_Clean"),
+            # Clean up time string (remove " kW" suffix) and parse as time
+            pl.col("Time").str.replace(" kW", "").str.strptime(pl.Time, format="%I:%M %p").alias("Time_Parsed"),
             
             # Convert Power_kW to float32
             pl.col("Power_kW").cast(pl.Float32),
             
             # Add datetime modified as current timestamp
             pl.lit(datetime.now(timezone.utc)).alias("Datetime_Modified")
-        ])
-        
-        # Create full datetime by combining date and time
-        df_transformed = df_transformed.with_columns([
-            # Parse time and create datetime
-            pl.when(pl.col("Time_Clean") == "12:00 AM")
-            .then(pl.col("Date").dt.replace(hour=0, minute=0))
-            .when(pl.col("Time_Clean") == "12:30 AM")
-            .then(pl.col("Date").dt.replace(hour=0, minute=30))
-            .when(pl.col("Time_Clean").str.contains("AM"))
-            .then(
-                pl.col("Date").dt.replace(
-                    hour=pl.col("Time_Clean").str.extract(r"(\d+):").cast(pl.Int32) % 12,
-                    minute=pl.when(pl.col("Time_Clean").str.contains(":30"))
-                           .then(30).otherwise(0)
-                )
-            )
-            .when(pl.col("Time_Clean").str.contains("PM"))
-            .then(
-                pl.col("Date").dt.replace(
-                    hour=(pl.col("Time_Clean").str.extract(r"(\d+):").cast(pl.Int32) % 12) + 12,
-                    minute=pl.when(pl.col("Time_Clean").str.contains(":30"))
-                           .then(30).otherwise(0)
-                )
-            )
-            .alias("Datetime")
+        ]).with_columns([
+            # Combine date and time into datetime
+            pl.datetime(
+                year=pl.col("Date").dt.year(),
+                month=pl.col("Date").dt.month(),
+                day=pl.col("Date").dt.day(),
+                hour=pl.col("Time_Parsed").dt.hour(),
+                minute=pl.col("Time_Parsed").dt.minute(),
+                time_zone="UTC"
+            ).alias("Datetime")
         ])
         
         # Select final columns with proper schema
         final_df = df_transformed.select([
-            pl.col("Account_No").cast(pl.UInt32),
-            pl.col("Recorder_ID").cast(pl.UInt32),
-            pl.col("Datetime").cast(pl.Datetime("us", "UTC")),
+            pl.col("Account_No").str.to_integer(dtype=pl.Int64),
+            pl.col("Recorder_ID").str.to_integer(dtype=pl.Int64),
+            pl.col("Datetime"),
             pl.col("Power_kW"),
-            pl.col("Datetime_Modified").cast(pl.Datetime("us", "UTC"))
+            pl.col("Datetime_Modified")
         ])
         
         # Filter out any null power values
@@ -155,7 +133,7 @@ class PowerUsageETL:
     
     def load_to_database(self, new_data: pl.DataFrame) -> None:
         """
-        Load transformed data into the DuckDB-managed parquet database.
+        Load transformed data into the parquet database.
         
         Handles deduplication based on Datetime, Power kW, Recorder ID, and Account No.
         Keeps the row with the latest Datetime_Modified for duplicates.
@@ -166,37 +144,30 @@ class PowerUsageETL:
         if new_data.is_empty():
             return
         
-        # Connect to DuckDB
-        conn = duckdb.connect()
+        # Load existing data if database file exists
+        if self.database_file.exists():
+            existing_data = pl.read_parquet(self.database_file)
+            print(f"Loaded {len(existing_data)} existing rows from database")
+            
+            # Combine new and existing data
+            combined_data = pl.concat([existing_data, new_data])
+        else:
+            combined_data = new_data
+            print("Creating new database file")
         
-        try:
-            # Load existing data if database file exists
-            if self.database_file.exists():
-                existing_data = pl.read_parquet(self.database_file)
-                print(f"Loaded {len(existing_data)} existing rows from database")
-                
-                # Combine new and existing data
-                combined_data = pl.concat([existing_data, new_data])
-            else:
-                combined_data = new_data
-                print("Creating new database file")
-            
-            # Deduplication: keep row with latest Datetime_Modified for each unique combination
-            deduplicated_data = combined_data.sort("Datetime_Modified").unique(
-                subset=["Account_No", "Recorder_ID", "Datetime", "Power_kW"],
-                keep="last"
-            )
-            
-            duplicates_removed = len(combined_data) - len(deduplicated_data)
-            if duplicates_removed > 0:
-                print(f"Removed {duplicates_removed} duplicate rows")
-            
-            # Write to parquet file
-            deduplicated_data.write_parquet(self.database_file)
-            print(f"Database updated with {len(deduplicated_data)} total rows")
-            
-        finally:
-            conn.close()
+        # Deduplication: keep row with latest Datetime_Modified for each unique combination
+        deduplicated_data = combined_data.sort("Datetime_Modified").unique(
+            subset=["Account_No", "Recorder_ID", "Datetime", "Power_kW"],
+            keep="last"
+        )
+        
+        duplicates_removed = len(combined_data) - len(deduplicated_data)
+        if duplicates_removed > 0:
+            print(f"Removed {duplicates_removed} duplicate rows")
+        
+        # Write to parquet file
+        deduplicated_data.write_parquet(self.database_file)
+        print(f"Database updated with {len(deduplicated_data)} total rows")
     
     def archive_file(self, file_path: Path) -> None:
         """Move processed file to archived directory."""
@@ -249,7 +220,7 @@ class PowerUsageETL:
         
         df = pl.read_parquet(self.database_file)
         
-        print(f"\nDatabase Statistics:")
+        print("\nDatabase Statistics:")
         print(f"Total rows: {len(df)}")
         print(f"Date range: {df['Datetime'].min()} to {df['Datetime'].max()}")
         print(f"Unique accounts: {df['Account_No'].n_unique()}")
