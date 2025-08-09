@@ -7,6 +7,11 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use uuid::Uuid;
+use chrono::{DateTime, Utc, Duration, NaiveDateTime, Datelike, Timelike};
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::record::RowAccessor;
+use std::collections::HashMap;
+use std::fs::File;
 
 #[derive(Serialize, Deserialize)]
 struct UploadResponse {
@@ -22,8 +27,33 @@ struct ProcessingResponse {
     rows_processed: Option<usize>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct PowerUsageData {
+    datetime: String,
+    power_kw: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PowerUsageResponse {
+    success: bool,
+    data: Vec<PowerUsageData>,
+    aggregation: String,
+    total_points: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DataRangeRequest {
+    start_date: Option<String>,
+    end_date: Option<String>,
+    aggregation: Option<String>, // "30min", "1hour", "3hour", "6hour", "1day", "7day", "1month"
+}
+
 async fn index() -> impl Responder {
     actix_files::NamedFile::open_async("web-ui/static/index.html").await
+}
+
+async fn visualization() -> impl Responder {
+    actix_files::NamedFile::open_async("web-ui/static/visualization.html").await
 }
 
 async fn upload_file(mut payload: Multipart) -> Result<HttpResponse, Error> {
@@ -184,6 +214,138 @@ async fn get_status() -> Result<HttpResponse, Error> {
     Ok(HttpResponse::Ok().json(response))
 }
 
+fn aggregate_data(data: Vec<(DateTime<Utc>, f32)>, aggregation: &str) -> Vec<(DateTime<Utc>, f32)> {
+    if aggregation == "30min" {
+        return data;
+    }
+    
+    let mut buckets: HashMap<String, Vec<f32>> = HashMap::new();
+    
+    for (datetime, power) in data {
+        let bucket_key = match aggregation {
+            "1hour" => datetime.format("%Y-%m-%dT%H:00:00Z").to_string(),
+            "3hour" => {
+                let hour = datetime.hour();
+                let bucket_hour = (hour / 3) * 3;
+                datetime.format(&format!("%Y-%m-%dT{:02}:00:00Z", bucket_hour)).to_string()
+            }
+            "6hour" => {
+                let hour = datetime.hour();
+                let bucket_hour = (hour / 6) * 6;
+                datetime.format(&format!("%Y-%m-%dT{:02}:00:00Z", bucket_hour)).to_string()
+            }
+            "1day" => datetime.format("%Y-%m-%dT00:00:00Z").to_string(),
+            "7day" => {
+                let week_start = datetime - Duration::days(datetime.weekday().num_days_from_monday() as i64);
+                week_start.format("%Y-%m-%dT00:00:00Z").to_string()
+            }
+            "1month" => datetime.format("%Y-%m-01T00:00:00Z").to_string(),
+            _ => datetime.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        };
+        
+        buckets.entry(bucket_key).or_insert_with(Vec::new).push(power);
+    }
+    
+    let mut aggregated = Vec::new();
+    for (bucket_key, powers) in buckets {
+        if let Ok(datetime) = DateTime::parse_from_rfc3339(&bucket_key) {
+            let avg_power = powers.iter().sum::<f32>() / powers.len() as f32;
+            aggregated.push((datetime.with_timezone(&Utc), avg_power));
+        }
+    }
+    
+    aggregated.sort_by_key(|(dt, _)| *dt);
+    aggregated
+}
+
+async fn get_power_usage_data(request: web::Json<DataRangeRequest>) -> Result<HttpResponse, Error> {
+    let database_path = "data/power_usage_database.parquet";
+    
+    if !Path::new(database_path).exists() {
+        let response = PowerUsageResponse {
+            success: false,
+            data: vec![],
+            aggregation: "none".to_string(),
+            total_points: 0,
+        };
+        return Ok(HttpResponse::NotFound().json(response));
+    }
+    
+    // Read the Parquet file
+    let file = File::open(database_path).map_err(|e| {
+        actix_web::error::ErrorInternalServerError(format!("Failed to open parquet file: {}", e))
+    })?;
+    
+    let reader = SerializedFileReader::new(file).map_err(|e| {
+        actix_web::error::ErrorInternalServerError(format!("Failed to read parquet file: {}", e))
+    })?;
+    
+    let mut data = Vec::new();
+    
+    // Read all rows from the parquet file
+    let mut row_count = 0;
+    for row in reader {
+        let row = row.map_err(|e| {
+            actix_web::error::ErrorInternalServerError(format!("Failed to read row: {}", e))
+        })?;
+        
+        row_count += 1;
+        
+        // Extract datetime and power values from the row
+        if let (Ok(datetime_str), Ok(power)) = (row.get_string(0), row.get_double(1)) {
+            println!("Row {}: datetime='{}', power={}", row_count, datetime_str, power);
+            if let Ok(datetime) = DateTime::parse_from_rfc3339(&datetime_str) {
+                data.push((datetime.with_timezone(&Utc), power as f32));
+            } else {
+                println!("Failed to parse datetime: '{}'", datetime_str);
+            }
+        } else {
+            println!("Failed to extract values from row {}", row_count);
+        }
+    }
+    
+    println!("Total rows read: {}, valid data points: {}", row_count, data.len());
+    
+    // Apply date filters if provided
+    if let Some(start_date) = &request.start_date {
+        if let Ok(start_dt) = DateTime::parse_from_rfc3339(start_date) {
+            data.retain(|(dt, _)| *dt >= start_dt.with_timezone(&Utc));
+        }
+    }
+    
+    if let Some(end_date) = &request.end_date {
+        if let Ok(end_dt) = DateTime::parse_from_rfc3339(end_date) {
+            data.retain(|(dt, _)| *dt <= end_dt.with_timezone(&Utc));
+        }
+    }
+    
+    // Sort by datetime
+    data.sort_by_key(|(dt, _)| *dt);
+    
+    // Apply aggregation
+    let aggregation = request.aggregation.as_deref().unwrap_or("30min");
+    let aggregated_data = aggregate_data(data, aggregation);
+    
+    // Convert to response format
+    let response_data: Vec<PowerUsageData> = aggregated_data
+        .into_iter()
+        .map(|(datetime, power_kw)| PowerUsageData {
+            datetime: datetime.to_rfc3339(),
+            power_kw,
+        })
+        .collect();
+    
+    let total_points = response_data.len();
+    let response = PowerUsageResponse {
+        success: true,
+        data: response_data,
+        aggregation: aggregation.to_string(),
+        total_points,
+    };
+    
+    Ok(HttpResponse::Ok().json(response))
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     // Initialize logging
@@ -195,9 +357,11 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .service(Files::new("/static", "web-ui/static").show_files_listing())
             .route("/", web::get().to(index))
+            .route("/visualization", web::get().to(visualization))
             .route("/upload", web::post().to(upload_file))
             .route("/process", web::post().to(process_files))
             .route("/status", web::get().to(get_status))
+            .route("/api/power-usage", web::post().to(get_power_usage_data))
     })
     .bind("127.0.0.1:8080")?
     .run()
